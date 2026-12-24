@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- Minimum supported Rust version raised from 1.88 to 1.89, for the standard library's file lock.
+
+### Fixed
+
+- Two agents could both be told they had won the same expired claim. Taking, renewing and releasing a claim now run under a file lock shared by all worktrees of the clone. Agents still running 0.5.0 don't take the lock, so upgrade all of them.
+
 ## [0.5.0] - 2026-10-31
 
 ### Upgrading

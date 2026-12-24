@@ -3,12 +3,19 @@
 //! Soft intent locks live in each worktree's own `.hief/hief.db`, so two
 //! worktrees never see each other's. Claims are one JSON file per issue under
 //! `$(git rev-parse --git-common-dir)/hief/claims/`, a directory all worktrees
-//! of the clone share. No daemon and no `flock`: a claim is created by writing
-//! a temp file and hard-linking it into place, which fails if the claim exists.
+//! of the clone share. There is no daemon.
+//!
+//! Every change to a claim (take, renew, take over, release) reads the current
+//! claim and then acts on it, so it runs under an exclusive lock on `.lock` in
+//! that directory. This is the standard library's portable file lock, not the
+//! `flock` command, which macOS lacks. The OS drops it when its holder exits,
+//! so a crashed agent can't leave it held. Readers need no lock: claims are
+//! written to a temp file and moved into place whole.
 //!
 //! Intent locks stay separate. They guard files for one intent inside the
 //! database; claims say who works on an issue, across worktrees.
 
+use std::fs::File;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -147,8 +154,21 @@ impl Claims {
         serde_json::from_str(&std::fs::read_to_string(path).ok()?).ok()
     }
 
-    fn write_tmp(&self, claim: &Claim) -> Result<PathBuf> {
+    /// Lock the claims directory against other writers until the returned file
+    /// is dropped. Held only for a few file operations.
+    fn lock(&self) -> Result<File> {
         std::fs::create_dir_all(&self.dir)?;
+        let file = File::options()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(self.dir.join(".lock"))?;
+        file.lock()?;
+        Ok(file)
+    }
+
+    /// Call with the lock held: the name is unique per process, not per thread.
+    fn write_tmp(&self, claim: &Claim) -> Result<PathBuf> {
         let tmp = self.dir.join(format!(
             ".tmp-{}-{}",
             std::process::id(),
@@ -169,13 +189,16 @@ impl Claims {
             claimed_at: now,
             expires_at: now + lease_secs,
         };
+        let _lock = self.lock()?;
         let tmp = self.write_tmp(&claim)?;
         let result = self.install(&path, &tmp, &claim, now);
         let _ = std::fs::remove_file(&tmp);
         result.map(|()| claim)
     }
 
+    /// Move `tmp` into place as the claim at `path`. Call with the lock held.
     fn install(&self, path: &Path, tmp: &Path, claim: &Claim, now: i64) -> Result<()> {
+        // Linking fails if a claim exists, even one made by a hief without the lock.
         match std::fs::hard_link(tmp, path) {
             Ok(()) => return Ok(()),
             Err(e) if e.kind() != std::io::ErrorKind::AlreadyExists => return Err(e.into()),
@@ -184,33 +207,19 @@ impl Claims {
         // A claim exists. An unreadable file counts as abandoned.
         if let Some(existing) = Self::read(path)
             && !existing.is_expired(now)
+            && existing.holder != claim.holder
         {
-            if existing.holder == claim.holder {
-                // Renewal by the holder: replace in one step.
-                std::fs::rename(tmp, path)?;
-                return Ok(());
-            }
             return Err(conflict(&existing));
         }
-        // Expired: remove then link again. If two takers race, one link loses.
-        let _ = std::fs::remove_file(path);
-        match std::fs::hard_link(tmp, path) {
-            Ok(()) => Ok(()),
-            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Self::read(path)
-                .map(|c| Err(conflict(&c)))
-                .unwrap_or_else(|| {
-                    Err(HiefError::Claim(format!(
-                        "{} was just claimed",
-                        claim.issue
-                    )))
-                }),
-            Err(e) => Err(e.into()),
-        }
+        // Ours to renew, or expired. The lock keeps it that way until the rename.
+        std::fs::rename(tmp, path)?;
+        Ok(())
     }
 
     /// Release a claim. Only the holder may, unless `force`.
     pub fn release(&self, issue: &str, holder: &Holder, force: bool) -> Result<Claim> {
         let path = self.path_for(issue)?;
+        let _lock = self.lock()?;
         let existing =
             Self::read(&path).ok_or_else(|| HiefError::Claim(format!("{issue} is not claimed")))?;
         if existing.holder != *holder && !force {
@@ -378,6 +387,42 @@ mod tests {
         let taken = c.claim("12", &holder("b", "/wt/b"), 100, 1100).unwrap();
         assert_eq!(taken.holder.agent, "b");
         assert_eq!(c.list().unwrap()[0].holder.agent, "b");
+    }
+
+    /// Many agents race for a claim whose holder died, while that holder comes
+    /// back and releases it. Exactly one agent may win, and its claim must
+    /// survive.
+    #[test]
+    fn racing_takeovers_of_an_expired_claim_have_one_winner() {
+        const AGENTS: usize = 8;
+        let (_d, c) = claims();
+        let dead = holder("dead", "/wt/dead");
+        for round in 0..200 {
+            let issue = round.to_string();
+            c.claim(&issue, &dead, 100, 1000).unwrap();
+            let start = std::sync::Barrier::new(AGENTS + 1);
+            let winners: Vec<Claim> = std::thread::scope(|s| {
+                let takers: Vec<_> = (0..AGENTS)
+                    .map(|i| {
+                        let (c, issue, start) = (&c, &issue, &start);
+                        s.spawn(move || {
+                            let me = holder(&format!("a{i}"), "/wt/a");
+                            start.wait();
+                            c.claim(issue, &me, 100, 2000).ok()
+                        })
+                    })
+                    .collect();
+                start.wait();
+                let _ = c.release(&issue, &dead, false);
+                takers
+                    .into_iter()
+                    .filter_map(|t| t.join().unwrap())
+                    .collect()
+            });
+            assert_eq!(winners.len(), 1, "round {round}: {winners:?}");
+            let on_disk = Claims::read(&c.path_for(&issue).unwrap()).unwrap();
+            assert_eq!(on_disk.holder, winners[0].holder, "round {round}");
+        }
     }
 
     #[test]

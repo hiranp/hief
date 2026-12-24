@@ -7,7 +7,7 @@
 [![CI](https://github.com/hiranp/hief/actions/workflows/ci.yml/badge.svg)](https://github.com/hiranp/hief/actions/workflows/ci.yml)
 [![Release](https://img.shields.io/github/v/release/hiranp/hief)](https://github.com/hiranp/hief/releases/latest)
 [![License: MIT OR Apache-2.0](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue.svg)](LICENSE)
-[![Rust](https://img.shields.io/badge/rust-1.88%2B-orange.svg)](https://www.rust-lang.org/)
+[![Rust](https://img.shields.io/badge/rust-1.89%2B-orange.svg)](https://www.rust-lang.org/)
 [![MCP](https://img.shields.io/badge/protocol-MCP-green.svg)](https://modelcontextprotocol.io/)
 
 [Getting Started](#getting-started) •
@@ -110,7 +110,7 @@ HIEF Server
 
 ### Prerequisites
 
-- [Rust](https://rustup.rs/) stable toolchain (MSRV **1.88+**)
+- [Rust](https://rustup.rs/) stable toolchain (MSRV **1.89+**)
 - Git (for blame and hooks integration)
 
 ### Install
@@ -311,7 +311,9 @@ jobs:
 
 Parallel agents in separate git worktrees can claim issues so they do not
 collide. Claims are one file per issue under `$(git rev-parse --git-common-dir)/hief/claims/`,
-which every worktree of the clone shares. There is no daemon and no `flock`.
+which every worktree of the clone shares. There is no daemon.
+Changes take a short file lock that the OS drops if an agent crashes; it does not need
+the `flock` command.
 
 ```sh
 hief claim 42 --lease 4h --agent claude-1   # fails if someone holds a live claim
