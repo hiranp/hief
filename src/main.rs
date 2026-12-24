@@ -53,6 +53,8 @@ async fn main() {
             EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new(filter)),
         )
         .with_target(false)
+        // stdout carries `--json` output and the MCP stdio protocol.
+        .with_writer(std::io::stderr)
         .init();
 
     // Determine project root (current directory)
@@ -115,6 +117,8 @@ async fn run(cli: Cli, project_root: PathBuf) -> anyhow::Result<()> {
                 } => {
                     cli::commands::index_search(
                         &db,
+                        &project_root,
+                        &config,
                         &query,
                         top_k,
                         language.as_deref(),

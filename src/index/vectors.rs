@@ -14,7 +14,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
-use tracing::info;
+use tracing::{debug, info};
 
 use crate::db::Database;
 use crate::errors::{HiefError, Result};
@@ -192,7 +192,7 @@ pub fn embed_text(text: &str, dimensions: usize) -> Result<Vec<f32>> {
 /// file, even the unchanged ones.
 pub async fn init(db: &Database, config: &VectorConfig) -> Result<bool> {
     if !config.enabled {
-        info!("Vector search is disabled in configuration");
+        debug!("Vector search is disabled in configuration");
         return Ok(false);
     }
     distance_function(&config.metric)?;
@@ -207,7 +207,7 @@ pub async fn init(db: &Database, config: &VectorConfig) -> Result<bool> {
         db.conn()
             .execute(
                 &format!(
-                    "CREATE TABLE {TABLE_NAME} (
+                    "CREATE TABLE IF NOT EXISTS {TABLE_NAME} (
                         chunk_id TEXT PRIMARY KEY,
                         file_path TEXT NOT NULL,
                         symbol_name TEXT,
@@ -226,7 +226,9 @@ pub async fn init(db: &Database, config: &VectorConfig) -> Result<bool> {
             .map_err(HiefError::Database)?;
         db.conn()
             .execute(
-                &format!("CREATE INDEX idx_{TABLE_NAME}_file ON {TABLE_NAME}(file_path)"),
+                &format!(
+                    "CREATE INDEX IF NOT EXISTS idx_{TABLE_NAME}_file ON {TABLE_NAME}(file_path)"
+                ),
                 (),
             )
             .await
@@ -266,7 +268,8 @@ pub async fn store_embeddings(
     init(db, config).await?;
 
     let conn = db.conn();
-    conn.execute("BEGIN", ())
+    // A savepoint, not BEGIN: the index build already has a transaction open.
+    conn.execute("SAVEPOINT store_embeddings", ())
         .await
         .map_err(HiefError::Database)?;
     for chunk in chunks {
@@ -292,11 +295,12 @@ pub async fn store_embeddings(
             )
             .await;
         if let Err(error) = result {
-            let _ = conn.execute("ROLLBACK", ()).await;
+            let _ = conn.execute("ROLLBACK TO store_embeddings", ()).await;
+            let _ = conn.execute("RELEASE store_embeddings", ()).await;
             return Err(HiefError::Database(error));
         }
     }
-    conn.execute("COMMIT", ())
+    conn.execute("RELEASE store_embeddings", ())
         .await
         .map_err(HiefError::Database)?;
 
@@ -328,7 +332,10 @@ pub async fn search(
         )));
     }
 
-    if let Some(cached) = read_semantic_cache(db, query_vector, query).await? {
+    // Read before searching: if the index changes under this search, its results
+    // are cached under the old revision and never served for the new one.
+    let revision = index_revision(db).await?;
+    if let Some(cached) = read_semantic_cache(db, query_vector, query, &revision).await? {
         let contexts: Vec<&str> = cached.iter().map(|r| r.content.as_str()).collect();
         let groundedness = if contexts.is_empty() {
             0.0
@@ -397,7 +404,7 @@ pub async fn search(
 
     let _ = crate::router::emit_shadow_signal(db, "semantic", Some(groundedness)).await;
 
-    write_semantic_cache(db, query_vector, query, &results).await?;
+    write_semantic_cache(db, query_vector, query, &revision, &results).await?;
     Ok(SemanticSearchOutcome {
         results,
         cache_used: false,
@@ -551,8 +558,37 @@ fn distance_function(metric: &str) -> Result<&'static str> {
     }
 }
 
-fn semantic_cache_key(query_vector: &[f32], query: &SemanticQuery) -> (String, String, String) {
-    let query_fingerprint = blake3::hash(query.query.as_bytes()).to_hex().to_string();
+/// Drop all cached results. The index build calls this when a file changes.
+pub(crate) async fn clear_cache(db: &Database) -> Result<()> {
+    db.conn().execute("DELETE FROM semantic_cache", ()).await?;
+    Ok(())
+}
+
+/// A value that differs after any change to the indexed chunks. AUTOINCREMENT
+/// ids only grow, so an insert raises the first part; a delete lowers the second.
+async fn index_revision(db: &Database) -> Result<String> {
+    let mut rows = db
+        .conn()
+        .query(
+            "SELECT COALESCE((SELECT seq FROM sqlite_sequence WHERE name = 'chunks'), 0),
+                    (SELECT COUNT(*) FROM chunks)",
+            (),
+        )
+        .await?;
+    match rows.next().await? {
+        Some(row) => Ok(format!("{}:{}", row.get::<i64>(0)?, row.get::<i64>(1)?)),
+        None => Ok(String::new()),
+    }
+}
+
+fn semantic_cache_key(
+    query_vector: &[f32],
+    query: &SemanticQuery,
+    revision: &str,
+) -> (String, String, String) {
+    let query_fingerprint = blake3::hash(format!("{revision}\n{}", query.query).as_bytes())
+        .to_hex()
+        .to_string();
     let mut embedding_bytes = Vec::with_capacity(query_vector.len() * 4);
     for value in query_vector {
         embedding_bytes.extend_from_slice(&value.to_ne_bytes());
@@ -566,9 +602,10 @@ async fn read_semantic_cache(
     db: &Database,
     query_vector: &[f32],
     query: &SemanticQuery,
+    revision: &str,
 ) -> Result<Option<Vec<SemanticResult>>> {
     let (query_fingerprint, embedding_hash, language_scope) =
-        semantic_cache_key(query_vector, query);
+        semantic_cache_key(query_vector, query, revision);
     let now = unix_now();
 
     let mut rows = db
@@ -615,6 +652,7 @@ async fn write_semantic_cache(
     db: &Database,
     query_vector: &[f32],
     query: &SemanticQuery,
+    revision: &str,
     results: &[SemanticResult],
 ) -> Result<()> {
     if results.is_empty() {
@@ -622,7 +660,7 @@ async fn write_semantic_cache(
     }
 
     let (query_fingerprint, embedding_hash, language_scope) =
-        semantic_cache_key(query_vector, query);
+        semantic_cache_key(query_vector, query, revision);
     let result_json = serde_json::to_string(results).map_err(|e| {
         HiefError::Other(format!("failed to serialize semantic cache payload: {e}"))
     })?;

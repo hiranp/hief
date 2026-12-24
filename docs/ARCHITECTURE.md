@@ -329,7 +329,7 @@ flowchart TD
 
 | Threat / Failure | Detection Mechanism | Platform Mitigation Strategy |
 | :--- | :--- | :--- |
-| **Index Staleness** | Modified files mismatch `file_meta` hashes | Auto-triggers indexing on git hooks (`hief hooks install`) or runs `hief index build` in shadow thread. |
+| **Index Staleness** | Modified files mismatch `file_meta` hashes | Every search and evaluation re-indexes changed files first and fails if it cannot. Git hooks (`hief hooks install`) also index after each commit. |
 | **Intent Sprawl / Clutter** | Active intent count in `libsql` exceeds maximum allowed threshold | Server enforces auto-archival for intents inactive for $> 7$ days; MCP caps maximum result output lists. |
 | **Eval False Positives** | Golden set flags legitimate architectural patterns | Platform supports explicit TOML overrides and manual sign-offs with provenance logging in `tool_events`. |
 | **SQLite DB Corruption** | Read-write queries throw hard SQLITE_CORRUPT errors | `hief doctor --fix` wipes the `.hief/hief.db` file and performs a complete incremental rebuild directly from the workspace. |

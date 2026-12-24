@@ -11,7 +11,7 @@ pub use crate::router::route_query;
 
 use std::collections::HashMap;
 use std::path::Path;
-use tracing::{info, warn};
+use tracing::{debug, info};
 
 use crate::config::IndexConfig;
 use crate::db::Database;
@@ -21,7 +21,7 @@ use schemars::JsonSchema;
 
 use self::chunker::{Chunk, Chunker};
 use self::search::{SearchQuery, SearchResult};
-use self::walker::FileWalker;
+use self::walker::{FileEntry, FileWalker};
 
 /// Statistics about the current index state.
 #[derive(Debug, Clone, serde::Serialize, JsonSchema)]
@@ -44,6 +44,9 @@ pub struct BuildReport {
 }
 
 /// Build or update the code index incrementally.
+///
+/// Every reader of the index calls this first, so it is cheap when nothing
+/// changed and safe to run concurrently, both within and across processes.
 pub async fn build(
     db: &Database,
     project_root: &Path,
@@ -55,105 +58,76 @@ pub async fn build(
     let mut files_updated = 0usize;
     let mut total_chunks = 0usize;
 
+    let (_guard, db) = db.lock_for_indexing().await;
+    let db = &db;
+
     // A freshly created vector table is empty: embed every file, not just changed ones.
     let reembed_all = vectors::init(db, vector_config).await?;
 
-    let walker = FileWalker::new(project_root);
+    // Load what is indexed before walking. Whatever is left in this map at the
+    // end is gone from disk; a file another process indexes meanwhile is not in
+    // it, so it can't be pruned by mistake.
+    let mut indexed = load_file_meta(db).await?;
+
     let chunker = Chunker::new(config.max_chunk_tokens);
-    let files = walker.walk()?;
-
-    // Track which files we've seen for pruning
-    let mut seen_paths: Vec<String> = Vec::with_capacity(files.len());
-
-    for file_entry in &files {
-        let rel_path = file_entry.rel_path.clone();
-        seen_paths.push(rel_path.clone());
-
-        let content = match std::fs::read_to_string(&file_entry.abs_path) {
+    for file in &FileWalker::new(project_root).walk()? {
+        // An unreadable file stays in `indexed` and is pruned: its old chunks
+        // no longer describe it.
+        let content = match std::fs::read_to_string(&file.abs_path) {
             Ok(c) => c,
             Err(e) => {
-                warn!("Skipping {}: {}", rel_path, e);
+                debug!("Skipping {}: {}", file.rel_path, e);
                 continue;
             }
         };
 
-        let file_hash = blake3::hash(content.as_bytes()).to_hex().to_string();
-
-        // Check if file is already indexed with the same hash
-        let existing_hash = get_file_hash(db, &rel_path).await?;
-        if existing_hash.as_deref() == Some(file_hash.as_str()) && !reembed_all {
-            // File unchanged, skip
-            let count = get_chunk_count(db, &rel_path).await?;
-            total_chunks += count;
+        let previous = indexed.remove(&file.rel_path);
+        if let Some((hash, chunk_count)) = &previous
+            && !reembed_all
+            && *hash == content_hash(&content)
+        {
+            total_chunks += chunk_count;
             continue;
         }
 
-        // Determine language
-        let language = match file_entry.language.as_deref() {
-            Some(l) => l.to_string(),
-            None => {
-                warn!("Skipping {} (unknown language)", rel_path);
-                continue;
-            }
-        };
-
-        // Delete old chunks for this file
-        if existing_hash.is_some() {
-            delete_file_chunks(db, &rel_path).await?;
+        total_chunks += in_transaction(
+            db,
+            index_file(db, file, &chunker, vector_config, reembed_all),
+        )
+        .await?;
+        if previous.is_some() {
             files_updated += 1;
         } else {
             files_new += 1;
         }
-
-        // Parse and chunk
-        let chunks = chunker.chunk(&content, &language, &rel_path);
-
-        if vector_config.enabled {
-            vectors::prune_deleted(db, std::slice::from_ref(&rel_path), vector_config).await?;
-        }
-
-        // Insert chunks
-        let chunk_count = chunks.len();
-        for chunk in &chunks {
-            insert_chunk(db, chunk).await?;
-        }
-
-        if vector_config.enabled && !chunks.is_empty() {
-            let embedded_chunks = vectors::embed_chunks(&chunks, vector_config.dimensions)?;
-            vectors::store_embeddings(db, &embedded_chunks, vector_config).await?;
-        }
-
-        // Update file metadata
-        upsert_file_meta(db, &rel_path, &file_hash, chunk_count, &language).await?;
-        total_chunks += chunk_count;
     }
 
     // Prune files no longer on disk
-    let deleted_paths = prune_deleted_files(db, &seen_paths).await?;
-    if vector_config.enabled && !deleted_paths.is_empty() {
-        vectors::prune_deleted(db, &deleted_paths, vector_config).await?;
+    let files_removed = indexed.len();
+    if files_removed > 0 {
+        let deleted: Vec<String> = indexed.into_keys().collect();
+        in_transaction(db, remove_files(db, &deleted, vector_config)).await?;
     }
-    let files_removed = deleted_paths.len();
-
-    let duration_ms = start.elapsed().as_millis() as u64;
 
     let report = BuildReport {
         files_new,
         files_updated,
         files_removed,
         total_chunks,
-        duration_ms,
+        duration_ms: start.elapsed().as_millis() as u64,
     };
 
-    info!(
-        "Indexed {} files ({} new, {} updated, {} removed), {} chunks, {}ms",
-        files_new + files_updated,
-        files_new,
-        files_updated,
-        files_removed,
-        total_chunks,
-        duration_ms,
-    );
+    if files_new + files_updated + files_removed > 0 {
+        info!(
+            "Indexed {} files ({} new, {} updated, {} removed), {} chunks, {}ms",
+            files_new + files_updated,
+            files_new,
+            files_updated,
+            files_removed,
+            total_chunks,
+            report.duration_ms,
+        );
+    }
 
     Ok(report)
 }
@@ -246,47 +220,115 @@ pub async fn status(db: &Database, project_root: &Path) -> Result<IndexStats> {
 // Internal helpers
 // ---------------------------------------------------------------------------
 
-async fn get_file_hash(db: &Database, file_path: &str) -> Result<Option<String>> {
-    let mut rows = db
-        .conn()
-        .query(
-            "SELECT content_hash FROM file_meta WHERE file_path = ?1",
-            [file_path],
-        )
-        .await
-        .map_err(crate::errors::HiefError::Database)?;
-    if let Some(row) = rows
-        .next()
-        .await
-        .map_err(crate::errors::HiefError::Database)?
-    {
-        Ok(Some(
-            row.get(0).map_err(crate::errors::HiefError::Database)?,
-        ))
-    } else {
-        Ok(None)
-    }
+fn content_hash(content: &str) -> String {
+    blake3::hash(content.as_bytes()).to_hex().to_string()
 }
 
-async fn get_chunk_count(db: &Database, file_path: &str) -> Result<usize> {
+/// Run `work` in a write transaction on `db`: all of it lands, or none.
+async fn in_transaction<T>(db: &Database, work: impl Future<Output = Result<T>>) -> Result<T> {
+    // IMMEDIATE takes the write lock now, so `work` reads the latest committed state.
+    db.conn().execute("BEGIN IMMEDIATE", ()).await?;
+    let result = match work.await {
+        Ok(value) => match db.conn().execute("COMMIT", ()).await {
+            Ok(_) => Ok(value),
+            Err(e) => Err(e.into()),
+        },
+        Err(e) => Err(e),
+    };
+    if result.is_err() {
+        let _ = db.conn().execute("ROLLBACK", ()).await;
+    }
+    result
+}
+
+/// Re-index one file and return its chunk count. Call inside a transaction.
+async fn index_file(
+    db: &Database,
+    file: &FileEntry,
+    chunker: &Chunker,
+    vector_config: &vectors::VectorConfig,
+    force: bool,
+) -> Result<usize> {
+    let path = file.rel_path.as_str();
+    // Read again under the write lock. Another process may be indexing the same
+    // file, and whoever writes last must also have read last.
+    let content = match std::fs::read_to_string(&file.abs_path) {
+        Ok(c) => c,
+        Err(e) => {
+            debug!("Removing {} from the index: {}", path, e);
+            remove_files(db, std::slice::from_ref(&file.rel_path), vector_config).await?;
+            return Ok(0);
+        }
+    };
+    let hash = content_hash(&content);
+    if !force
+        && let Some((indexed_hash, chunk_count)) = get_file_meta(db, path).await?
+        && indexed_hash == hash
+    {
+        return Ok(chunk_count);
+    }
+
+    remove_files(db, std::slice::from_ref(&file.rel_path), vector_config).await?;
+
+    let language = file.language.as_deref().unwrap_or_default();
+    let chunks = chunker.chunk(&content, language, path);
+    for chunk in &chunks {
+        insert_chunk(db, chunk).await?;
+    }
+    if vector_config.enabled && !chunks.is_empty() {
+        let embedded_chunks = vectors::embed_chunks(&chunks, vector_config.dimensions)?;
+        vectors::store_embeddings(db, &embedded_chunks, vector_config).await?;
+    }
+    upsert_file_meta(db, path, &hash, chunks.len(), language).await?;
+    Ok(chunks.len())
+}
+
+/// Drop everything indexed for `paths`. Call inside a transaction.
+async fn remove_files(
+    db: &Database,
+    paths: &[String],
+    vector_config: &vectors::VectorConfig,
+) -> Result<()> {
+    for path in paths {
+        delete_file_chunks(db, path).await?;
+        db.conn()
+            .execute(
+                "DELETE FROM file_meta WHERE file_path = ?1",
+                [path.as_str()],
+            )
+            .await?;
+    }
+    vectors::prune_deleted(db, paths, vector_config).await?;
+    vectors::clear_cache(db).await
+}
+
+/// Content hash and chunk count of every indexed file, by path.
+async fn load_file_meta(db: &Database) -> Result<HashMap<String, (String, usize)>> {
     let mut rows = db
         .conn()
         .query(
-            "SELECT chunk_count FROM file_meta WHERE file_path = ?1",
+            "SELECT file_path, content_hash, chunk_count FROM file_meta",
+            (),
+        )
+        .await?;
+    let mut meta = HashMap::new();
+    while let Some(row) = rows.next().await? {
+        meta.insert(row.get(0)?, (row.get(1)?, row.get::<i64>(2)? as usize));
+    }
+    Ok(meta)
+}
+
+async fn get_file_meta(db: &Database, file_path: &str) -> Result<Option<(String, usize)>> {
+    let mut rows = db
+        .conn()
+        .query(
+            "SELECT content_hash, chunk_count FROM file_meta WHERE file_path = ?1",
             [file_path],
         )
-        .await
-        .map_err(crate::errors::HiefError::Database)?;
-    if let Some(row) = rows
-        .next()
-        .await
-        .map_err(crate::errors::HiefError::Database)?
-    {
-        Ok(row
-            .get::<i64>(0)
-            .map_err(crate::errors::HiefError::Database)? as usize)
-    } else {
-        Ok(0)
+        .await?;
+    match rows.next().await? {
+        Some(row) => Ok(Some((row.get(0)?, row.get::<i64>(1)? as usize))),
+        None => Ok(None),
     }
 }
 
@@ -336,38 +378,4 @@ async fn upsert_file_meta(
         .await
         .map_err(crate::errors::HiefError::Database)?;
     Ok(())
-}
-
-async fn prune_deleted_files(db: &Database, seen_paths: &[String]) -> Result<Vec<String>> {
-    // Get all indexed file paths
-    let mut rows = db
-        .conn()
-        .query("SELECT file_path FROM file_meta", ())
-        .await
-        .map_err(crate::errors::HiefError::Database)?;
-
-    let mut to_delete = Vec::new();
-    while let Some(row) = rows
-        .next()
-        .await
-        .map_err(crate::errors::HiefError::Database)?
-    {
-        let path: String = row.get(0).map_err(crate::errors::HiefError::Database)?;
-        if !seen_paths.contains(&path) {
-            to_delete.push(path);
-        }
-    }
-
-    for path in &to_delete {
-        delete_file_chunks(db, path).await?;
-        db.conn()
-            .execute(
-                "DELETE FROM file_meta WHERE file_path = ?1",
-                [path.as_str()],
-            )
-            .await
-            .map_err(crate::errors::HiefError::Database)?;
-    }
-
-    Ok(to_delete)
 }

@@ -312,7 +312,7 @@ pub async fn doctor(
         fixed: false,
     };
 
-    match crate::eval::run_ci(db, project_root, &config.eval, None).await {
+    match crate::eval::run_ci(db, project_root, config, None).await {
         Ok(0) => {}
         Ok(1) => {
             eval_probe.status = "error".to_string();
@@ -330,7 +330,7 @@ pub async fn doctor(
 
             if fix {
                 crate::index::build(db, project_root, &config.index, &config.vectors).await?;
-                match crate::eval::run_ci(db, project_root, &config.eval, None).await {
+                match crate::eval::run_ci(db, project_root, config, None).await {
                     Ok(0) => {
                         eval_probe.status = "ok".to_string();
                         eval_probe.message =

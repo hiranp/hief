@@ -7,26 +7,31 @@ pub mod scorer;
 use serde::Serialize;
 use std::path::Path;
 
-use crate::config::EvalConfig;
+use crate::config::{Config, EvalConfig};
 use crate::db::Database;
 use crate::errors::Result;
 
 pub use self::scorer::EvalResult;
 
 /// Run evaluation against a specific golden set (or all).
+///
+/// Literal checks read the code index, so it is brought up to date first. If
+/// that fails, so does the evaluation: a score from a stale index is not a score.
 pub async fn run(
     db: &Database,
     project_root: &Path,
-    config: &EvalConfig,
+    config: &Config,
     golden_set_name: Option<&str>,
 ) -> Result<Vec<EvalResult>> {
-    let golden_dir = project_root.join(&config.golden_set_path);
+    let golden_dir = project_root.join(&config.eval.golden_set_path);
     let sets = golden::load_golden_sets(&golden_dir, golden_set_name)?;
+
+    crate::index::build(db, project_root, &config.index, &config.vectors).await?;
 
     let mut results = Vec::new();
 
     for set in &sets {
-        let result = scorer::evaluate(db, set, project_root, config.min_score).await?;
+        let result = scorer::evaluate(db, set, project_root, config.eval.min_score).await?;
         history::store_result(db, &result).await?;
         results.push(result);
     }
@@ -45,10 +50,11 @@ pub async fn run(
 pub async fn run_ci(
     db: &Database,
     project_root: &Path,
-    config: &EvalConfig,
+    config: &Config,
     golden_set_name: Option<&str>,
 ) -> Result<i32> {
     let results = run(db, project_root, config, golden_set_name).await?;
+    let config = &config.eval;
 
     for result in &results {
         // Check threshold

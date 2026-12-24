@@ -7,6 +7,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- `search_code`, `semantic_search`, `hief index search`, `hief index semantic` and evaluation now update the code index before reading it. The first search in a project that was never indexed builds the index, so it takes longer. If the update fails, the search or evaluation fails too.
+- Logs go to stderr. On stdout they mixed with `--json` output and the MCP stdio protocol.
+
+### Fixed
+
+- Code search missed code added, changed or deleted since the last `hief index build`, even with the server running. Semantic search could also serve cached results for the old code for 30 minutes.
+- Evaluation scored literal checks against the stale index, so a banned call passed until the index was rebuilt.
+- Re-indexing a changed file could panic or store wrong chunks, because the parser reused the file's previous syntax tree.
+- Several hief processes can index the same project at once without "database is locked" errors or duplicate chunks.
+- A file that can no longer be read as UTF-8 is dropped from the index instead of keeping its old content.
+
 ## [0.5.0] - 2026-10-31
 
 ### Upgrading

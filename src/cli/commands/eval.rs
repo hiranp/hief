@@ -16,11 +16,11 @@ pub async fn eval_run(
     json: bool,
 ) -> Result<i32> {
     if ci {
-        let exit_code = crate::eval::run_ci(db, project_root, &config.eval, golden).await?;
+        let exit_code = crate::eval::run_ci(db, project_root, config, golden).await?;
         return Ok(exit_code);
     }
 
-    let results = crate::eval::run(db, project_root, &config.eval, golden).await?;
+    let results = crate::eval::run(db, project_root, config, golden).await?;
 
     if json {
         println!("{}", serde_json::to_string_pretty(&results).unwrap());

@@ -3,11 +3,15 @@
 use libsql::{Builder, Connection};
 use serde::{Deserialize, Serialize};
 use std::path::Path;
+use std::sync::Arc;
 use tracing::{debug, info};
 
 use crate::errors::{HiefError, Result};
 use crate::scope;
 
+/// How long a connection waits for another writer before giving up. SQLite's
+/// default is not to wait at all.
+const BUSY_TIMEOUT_MS: u32 = 5_000;
 const MAX_SESSION_ID_LEN: usize = 128;
 const MAX_TOOL_LEN: usize = 128;
 const MAX_QUERY_LEN: usize = 2048;
@@ -16,6 +20,20 @@ const MAX_STRATEGY_LEN: usize = 512;
 #[derive(Clone)]
 pub struct Database {
     conn: Connection,
+    /// Connection reserved for index builds. Its transactions stay separate
+    /// from other handlers' writes on `conn`, and the mutex runs one build at
+    /// a time in this process.
+    index_conn: Arc<tokio::sync::Mutex<Connection>>,
+}
+
+async fn set_busy_timeout(conn: &Connection) -> Result<()> {
+    // `query`, not `execute`: this PRAGMA returns a row.
+    let mut rows = conn
+        .query(&format!("PRAGMA busy_timeout={BUSY_TIMEOUT_MS}"), ())
+        .await
+        .map_err(HiefError::Database)?;
+    rows.next().await.map_err(HiefError::Database)?;
+    Ok(())
 }
 
 impl Database {
@@ -32,6 +50,7 @@ impl Database {
             .map_err(HiefError::Database)?;
 
         let conn = db.connect().map_err(HiefError::Database)?;
+        set_busy_timeout(&conn).await?;
 
         // Enable WAL mode and NORMAL synchronous for concurrent read/write safety and performance
         // Use query (not execute) because PRAGMA journal_mode returns a result row
@@ -48,7 +67,17 @@ impl Database {
             .await
             .map_err(HiefError::Database)?;
 
-        let database = Self { conn };
+        let index_conn = db.connect().map_err(HiefError::Database)?;
+        set_busy_timeout(&index_conn).await?;
+        let _ = index_conn
+            .execute("PRAGMA synchronous=NORMAL", ())
+            .await
+            .map_err(HiefError::Database)?;
+
+        let database = Self {
+            conn,
+            index_conn: Arc::new(tokio::sync::Mutex::new(index_conn)),
+        };
         database.run_migrations().await?;
         Ok(database)
     }
@@ -66,7 +95,9 @@ impl Database {
             .await
             .map_err(HiefError::Database)?;
 
-        let database = Self { conn };
+        // A second connection to ":memory:" would be a separate database.
+        let index_conn = Arc::new(tokio::sync::Mutex::new(conn.clone()));
+        let database = Self { conn, index_conn };
         database.run_migrations().await?;
         Ok(database)
     }
@@ -74,6 +105,19 @@ impl Database {
     /// Get a reference to the underlying connection.
     pub fn conn(&self) -> &Connection {
         &self.conn
+    }
+
+    /// Wait for the index connection. The returned handle runs its queries on
+    /// that connection; keep the guard alive for as long as it is used.
+    pub(crate) async fn lock_for_indexing(
+        &self,
+    ) -> (tokio::sync::OwnedMutexGuard<Connection>, Database) {
+        let guard = self.index_conn.clone().lock_owned().await;
+        let db = Database {
+            conn: guard.clone(),
+            index_conn: self.index_conn.clone(),
+        };
+        (guard, db)
     }
 
     /// Run all schema migrations.

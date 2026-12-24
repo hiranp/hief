@@ -62,21 +62,12 @@ impl Chunker {
             return self.chunk_lines(source, language, file_path);
         }
 
-        static TREE_CACHE: std::sync::OnceLock<
-            std::sync::Mutex<std::collections::HashMap<String, tree_sitter::Tree>>,
-        > = std::sync::OnceLock::new();
-        let mut cache = TREE_CACHE
-            .get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
-            .lock()
-            .unwrap();
-
-        let old_tree = cache.get(file_path);
-        let Some(tree) = parser.parse(source, old_tree) else {
+        // Always a full parse. Passing a previous tree is only valid after
+        // `Tree::edit` describes every change; otherwise node offsets can point
+        // past the end of `source`.
+        let Some(tree) = parser.parse(source, None) else {
             return self.chunk_lines(source, language, file_path);
         };
-
-        cache.insert(file_path.to_string(), tree.clone());
-        drop(cache);
 
         let root = tree.root_node();
         let mut chunks = Vec::new();
@@ -333,6 +324,23 @@ mod tests {
 
     fn chunker() -> Chunker {
         Chunker::new(512)
+    }
+
+    /// The same path is chunked again after every edit, including ones that shrink it.
+    #[test]
+    fn test_chunk_same_path_with_different_content() {
+        let long = "pub fn first() -> u8 { 1 }\npub fn second() -> u8 { 2 }\n".repeat(20);
+        for source in [
+            long.as_str(),
+            "pub fn a() {}\n",
+            "struct S;\nfn b() {}\n",
+            &long,
+        ] {
+            let again = chunker().chunk(source, "rust", "src/same.rs");
+            let fresh = chunker().chunk(source, "rust", &format!("{}.rs", source.len()));
+            let contents = |c: &[Chunk]| c.iter().map(|c| c.content.clone()).collect::<Vec<_>>();
+            assert_eq!(contents(&again), contents(&fresh));
+        }
     }
 
     // -----------------------------------------------------------------------

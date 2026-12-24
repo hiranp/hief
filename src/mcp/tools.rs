@@ -112,6 +112,18 @@ impl HiefServer {
         })
     }
 
+    /// Bring the code index up to date with the files on disk.
+    async fn refresh_index(&self) -> crate::errors::Result<()> {
+        index::build(
+            &self.db,
+            &self.project_root,
+            &self.config.index,
+            &self.config.vectors,
+        )
+        .await?;
+        Ok(())
+    }
+
     /// Validates that a path is relative to the project root and doesn't escape it.
     fn validate_path(
         &self,
@@ -808,7 +820,11 @@ impl HiefServer {
         );
         let base_strategy = retrieval_strategy_name(&route);
 
-        let mut results = match index::search(&self.db, &search_query).await {
+        let searched = match self.refresh_index().await {
+            Ok(()) => index::search(&self.db, &search_query).await,
+            Err(err) => Err(err),
+        };
+        let mut results = match searched {
             Ok(results) => results,
             Err(err) => {
                 let latency_ms = started_at.elapsed().as_millis().min(i32::MAX as u128) as i32;
@@ -1033,7 +1049,7 @@ impl HiefServer {
         let results = crate::eval::run(
             &self.db,
             &self.project_root,
-            &self.config.eval,
+            &self.config,
             params.golden_set.as_deref(),
         )
         .await
@@ -1530,14 +1546,14 @@ impl HiefServer {
             top_k: self.validate_top_k("semantic_search", "top_k", params.top_k, 10)?,
             language: params.language.clone(),
         };
-        let outcome = match crate::index::vectors::search(
-            &self.db,
-            &query_vector,
-            &query,
-            &self.config.vectors,
-        )
-        .await
-        {
+        let searched = match self.refresh_index().await {
+            Ok(()) => {
+                crate::index::vectors::search(&self.db, &query_vector, &query, &self.config.vectors)
+                    .await
+            }
+            Err(err) => Err(err),
+        };
+        let outcome = match searched {
             Ok(outcome) => outcome,
             Err(err) => {
                 let strategy = lane_strategy_label(base_strategy, &lane, "error");
@@ -2190,6 +2206,47 @@ mod tests {
     }
     use crate::config::Config;
     use tempfile::tempdir;
+
+    /// A running server must find code that changed after it started, and must
+    /// not serve cached semantic results for the old index.
+    #[tokio::test]
+    async fn searches_follow_file_changes_while_serving() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let root = tmp.path().to_path_buf();
+        std::fs::write(
+            root.join("hief.toml"),
+            "[hief]\nversion = \"0.5.0\"\n[vectors]\nenabled = true\n",
+        )
+        .expect("write config");
+        std::fs::write(root.join("a.rs"), "pub fn alpha() {}\n").expect("write a.rs");
+        let db = crate::db::Database::open(&Config::db_path(&root))
+            .await
+            .expect("open db");
+        let server = HiefServer::try_new(db, root.clone()).expect("server");
+
+        let search = async || {
+            let args = json!({"query": "late_arrival"});
+            let keyword = server
+                .search_code(Parameters(serde_json::from_value(args.clone()).unwrap()))
+                .await
+                .map(|r| r.0.result.len())
+                .unwrap();
+            let semantic = server
+                .semantic_search(Parameters(serde_json::from_value(args).unwrap()))
+                .await
+                .map(|r| r.0)
+                .unwrap();
+            let found = semantic.results.iter().any(|r| r.file_path == "b.rs");
+            (keyword, found, semantic.cache_used)
+        };
+
+        assert_eq!(search().await, (0, false, false));
+        assert_eq!(search().await, (0, false, true), "unchanged index: cached");
+        std::fs::write(root.join("b.rs"), "pub fn late_arrival() {}\n").expect("write b.rs");
+        assert_eq!(search().await, (1, true, false));
+        std::fs::remove_file(root.join("b.rs")).expect("remove b.rs");
+        assert_eq!(search().await, (0, false, false));
+    }
 
     #[test]
     fn judge_parser_handles_wrapped_json() {

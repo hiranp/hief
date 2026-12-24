@@ -35,8 +35,11 @@ pub async fn index_build(
 }
 
 /// Search the code index.
+#[allow(clippy::too_many_arguments)]
 pub async fn index_search(
     db: &Database,
+    project_root: &Path,
+    config: &Config,
     query: &str,
     top_k: usize,
     language: Option<&str>,
@@ -52,6 +55,7 @@ pub async fn index_search(
         search_query.symbol_kind = Some(k.to_string());
     }
 
+    crate::index::build(db, project_root, &config.index, &config.vectors).await?;
     let results = crate::index::search(db, &search_query).await?;
 
     if json {
@@ -182,6 +186,7 @@ pub async fn index_semantic(
     };
     let db_path = Config::db_path(project_root);
     let db = crate::db::Database::open(&db_path).await?;
+    crate::index::build(&db, project_root, &config.index, &config.vectors).await?;
     let outcome =
         crate::index::vectors::search(&db, &query_vector, &semantic_query, &config.vectors).await?;
 
