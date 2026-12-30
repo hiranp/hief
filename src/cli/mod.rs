@@ -59,7 +59,8 @@ pub enum Commands {
 
     /// Documentation drift detection — validate scaffold against codebase (0–100 score)
     ///
-    /// Exit codes: 0 = clean, 1 = new errors, 2 = usage or config error.
+    /// Exit codes: 0 = clean, 1 = new errors (with --strict, also new warnings),
+    /// 2 = usage or config error.
     Check {
         /// Only print the one-line score summary
         #[arg(long)]
@@ -73,9 +74,12 @@ pub enum Commands {
         /// Ignore .hief/drift-baseline.json
         #[arg(long, conflicts_with = "write_baseline")]
         no_baseline: bool,
-        /// Only count issues in files changed since this git ref (git diff REF...HEAD)
+        /// Only count issues that changes since this git ref can have caused (git diff REF...HEAD)
         #[arg(long, value_name = "REF", conflicts_with = "write_baseline")]
         diff_base: Option<String>,
+        /// Fail on warnings too (dead paths, stale docs, broken commands, TODOs)
+        #[arg(long)]
+        strict: bool,
     },
 
     /// Claim an issue so other worktrees and agents see it is taken

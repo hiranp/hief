@@ -241,6 +241,7 @@ async fn run(cli: Cli, project_root: PathBuf) -> anyhow::Result<()> {
             write_baseline,
             no_baseline,
             diff_base,
+            strict,
         } => {
             let opts = cli::commands::CheckOptions {
                 quiet,
@@ -248,6 +249,7 @@ async fn run(cli: Cli, project_root: PathBuf) -> anyhow::Result<()> {
                 write_baseline,
                 no_baseline,
                 diff_base,
+                strict,
             };
             // Exit 2 (not 1) for bad config or git/baseline problems, so CI can
             // tell "new drift" from "the gate itself is broken".

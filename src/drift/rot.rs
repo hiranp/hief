@@ -11,7 +11,7 @@ use std::process::Command;
 use ignore::WalkBuilder;
 use ignore::gitignore::{Gitignore, GitignoreBuilder};
 
-use super::{DriftIssue, DriftSeverity};
+use super::{Cause, DriftIssue, DriftSeverity};
 use crate::config::Config;
 
 pub const TODO_ISSUE: &str = "todo-issue";
@@ -32,19 +32,40 @@ const TODO_EXTENSIONS: &[&str] = &[
     "sh", "bash", "swift",
 ];
 
+#[allow(clippy::too_many_arguments)]
 fn add(
     issues: &mut Vec<DriftIssue>,
     checker: &str,
     file: String,
     message: String,
     severity: DriftSeverity,
+    key: Option<String>,
+    causes: Vec<Cause>,
 ) {
     issues.push(DriftIssue {
         checker: checker.to_string(),
         file,
         message,
         severity,
+        key,
+        causes,
     });
+}
+
+/// `path` as cited in a file in `dir`, relative to the project root, with `.`
+/// and `..` resolved.
+fn resolve(dir: &str, path: &str) -> String {
+    let mut out: Vec<&str> = Vec::new();
+    for part in dir.split('/').chain(path.split('/')) {
+        match part {
+            "" | "." => {}
+            ".." => {
+                out.pop();
+            }
+            p => out.push(p),
+        }
+    }
+    out.join("/")
 }
 
 fn rel(root: &Path, path: &Path) -> String {
@@ -184,6 +205,20 @@ fn todo_on_line(line: &str) -> Option<Option<u64>> {
     None
 }
 
+/// The marker and the text after it: what identifies a TODO in the baseline,
+/// since the message is the same for every TODO in a file.
+fn todo_text(line: &str) -> String {
+    let start = ["TODO", "FIXME"]
+        .iter()
+        .filter_map(|m| line.find(m))
+        .min()
+        .unwrap_or(0);
+    line[start..]
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
 /// Scan sources for TODO/FIXME. `closed` is the set of closed issue numbers,
 /// or `None` when it is unknown (then only the missing-ref check runs).
 pub fn scan_todos(root: &Path, closed: Option<&BTreeSet<u64>>, issues: &mut Vec<DriftIssue>) {
@@ -205,6 +240,8 @@ pub fn scan_todos(root: &Path, closed: Option<&BTreeSet<u64>>, issues: &mut Vec<
                     at(),
                     "TODO/FIXME without an issue ref; write TODO(#123)".to_string(),
                     DriftSeverity::Warning,
+                    Some(format!("no ref: {}", todo_text(line))),
+                    Vec::new(),
                 ),
                 Some(Some(n)) if closed.is_some_and(|c| c.contains(&n)) => add(
                     issues,
@@ -212,6 +249,8 @@ pub fn scan_todos(root: &Path, closed: Option<&BTreeSet<u64>>, issues: &mut Vec<
                     at(),
                     format!("TODO(#{n}) points at a closed issue"),
                     DriftSeverity::Warning,
+                    Some(format!("closed: {}", todo_text(line))),
+                    Vec::new(),
                 ),
                 _ => {}
             }
@@ -348,6 +387,7 @@ pub fn check_cited_paths(root: &Path, config: &Config, issues: &mut Vec<DriftIss
             continue;
         };
         let doc_dir = doc.parent().unwrap_or(root);
+        let doc_dir_rel = rel(root, doc_dir);
         for seg in md_segments(&content)
             .iter()
             .filter(|s| s.kind == Kind::Inline)
@@ -376,6 +416,11 @@ pub fn check_cited_paths(root: &Path, config: &Config, issues: &mut Vec<DriftIss
                     at,
                     format!("cited path `{path}` does not exist"),
                     DriftSeverity::Warning,
+                    None,
+                    vec![
+                        Cause::Suffix(resolve("", &path)),
+                        Cause::Path(resolve(&doc_dir_rel, &path)),
+                    ],
                 ),
                 (Some(p), Some(n)) if p.is_file() => {
                     if let Ok(text) = std::fs::read_to_string(&p) {
@@ -387,6 +432,11 @@ pub fn check_cited_paths(root: &Path, config: &Config, issues: &mut Vec<DriftIss
                                 at,
                                 format!("`{path}:{n}` is past the end of the file ({total} lines)"),
                                 DriftSeverity::Warning,
+                                Some(format!("{path}:{n} is past the end")),
+                                vec![
+                                    Cause::Path(resolve("", &path)),
+                                    Cause::Path(resolve(&doc_dir_rel, &path)),
+                                ],
                             );
                         }
                     }
@@ -485,6 +535,8 @@ pub fn check_reference_freshness(root: &Path, _config: &Config, issues: &mut Vec
                         fm.verified_at
                     ),
                     DriftSeverity::Warning,
+                    None,
+                    Vec::new(),
                 );
                 continue;
             }
@@ -523,6 +575,8 @@ pub fn check_reference_freshness(root: &Path, _config: &Config, issues: &mut Vec
                     }
                 ),
                 DriftSeverity::Warning,
+                Some(format!("stale since {}", fm.verified_at)),
+                fm.covers.iter().cloned().map(Cause::Glob).collect(),
             );
         }
     }
@@ -696,6 +750,8 @@ pub fn check_instruction_literals(root: &Path, _config: &Config, issues: &mut Ve
                             at.clone(),
                             format!("script `{p}` does not exist"),
                             DriftSeverity::Warning,
+                            None,
+                            vec![Cause::Path(p.to_string())],
                         );
                     }
                 }
@@ -722,6 +778,8 @@ pub fn check_instruction_literals(root: &Path, _config: &Config, issues: &mut Ve
                                         "`{first} ... {script_name}` is used but there is no package.json"
                                     ),
                                     DriftSeverity::Warning,
+                                    None,
+                                    vec![Cause::Path("package.json".to_string())],
                                 );
                             }
                             Some(s) if !s.contains(script_name) => add(
@@ -730,6 +788,8 @@ pub fn check_instruction_literals(root: &Path, _config: &Config, issues: &mut Ve
                                 at,
                                 format!("package.json has no script `{script_name}`"),
                                 DriftSeverity::Warning,
+                                None,
+                                vec![Cause::Path("package.json".to_string())],
                             ),
                             _ => {}
                         }
@@ -749,6 +809,8 @@ pub fn check_instruction_literals(root: &Path, _config: &Config, issues: &mut Ve
                                         "`cargo {sub}` is not a cargo command, alias or installed subcommand"
                                     ),
                                     DriftSeverity::Info,
+                                    None,
+                                    vec![Cause::Path(".cargo".to_string())],
                                 );
                             }
                         }
@@ -765,6 +827,8 @@ pub fn check_instruction_literals(root: &Path, _config: &Config, issues: &mut Ve
                                             pair[1]
                                         ),
                                         DriftSeverity::Warning,
+                                        None,
+                                        vec![Cause::Suffix("Cargo.toml".to_string())],
                                     );
                                 }
                             }

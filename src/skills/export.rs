@@ -60,7 +60,7 @@ const BUILTIN: &[(&str, &str, &str)] = &[
     (
         "hief-drift",
         "Check that the .hief scaffold and agent docs still match the code, and gate CI on new drift. Use after editing docs, AGENTS.md, or conventions.",
-        "```sh\nhief check                          # 0-100 drift score and issues\nhief check --diff-base origin/main  # only files changed since main\nhief check --write-baseline         # accept today's drift; fail only on new\nhief check --format github          # CI annotations\nhief sync --backend none            # print a targeted repair prompt\n```\n\nExit codes: 0 clean, 1 new errors, 2 usage or config error.\n",
+        "```sh\nhief check                          # 0-100 drift score and issues\nhief check --strict                 # fail on warnings too, e.g. dead paths\nhief check --diff-base origin/main  # only issues caused by changes since main\nhief check --write-baseline         # accept today's drift; fail only on new\nhief check --format github          # CI annotations\nhief sync --backend none            # print a targeted repair prompt\n```\n\nExit codes: 0 clean, 1 new errors (with --strict, also new warnings), 2 usage or config error.\n",
     ),
     (
         "hief-patterns",

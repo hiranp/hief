@@ -65,6 +65,51 @@ pub struct DriftIssue {
     pub file: String,
     pub message: String,
     pub severity: DriftSeverity,
+    /// What identifies this issue in the baseline, when `message` holds details
+    /// that change while the issue stays the same (counts, ages, file lists).
+    #[serde(skip)]
+    pub key: Option<String>,
+    /// Files other than `file` that can cause this issue, so `--diff-base`
+    /// also catches a change that breaks an untouched doc.
+    #[serde(skip)]
+    pub causes: Vec<Cause>,
+}
+
+/// A place whose change can cause an issue in another file.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Cause {
+    /// This path (relative to the project root), or anything under it.
+    Path(String),
+    /// Any path that ends with these components, or anything under one.
+    Suffix(String),
+    /// Any path that matches this glob (`*` does not cross `/`).
+    Glob(String),
+}
+
+impl Cause {
+    /// Whether a change to `changed` (relative to the project root) is this cause.
+    pub fn matches(&self, changed: &str) -> bool {
+        let under = |p: &str| {
+            changed
+                .strip_prefix(p)
+                .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
+        };
+        match self {
+            Cause::Path(p) => under(p.trim_end_matches('/')),
+            Cause::Suffix(p) => {
+                let p = p.trim_end_matches('/');
+                under(p) || format!("{changed}/").contains(&format!("/{p}/"))
+            }
+            Cause::Glob(g) => {
+                let opts = glob::MatchOptions {
+                    require_literal_separator: true,
+                    ..Default::default()
+                };
+                under(g.trim_end_matches('/'))
+                    || glob::Pattern::new(g).is_ok_and(|p| p.matches_with(changed, opts))
+            }
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, JsonSchema)]
@@ -140,17 +185,50 @@ pub fn run(project_root: &Path, config: &Config) -> Result<DriftReport> {
 }
 
 fn push(issues: &mut Vec<DriftIssue>, checker: &str, file: &str, msg: &str, sev: DriftSeverity) {
+    push_with(issues, checker, file, msg, sev, None, Vec::new());
+}
+
+/// [`push`] with a baseline key and causes (see [`DriftIssue`]).
+fn push_with(
+    issues: &mut Vec<DriftIssue>,
+    checker: &str,
+    file: &str,
+    msg: &str,
+    sev: DriftSeverity,
+    key: Option<String>,
+    causes: Vec<Cause>,
+) {
     issues.push(DriftIssue {
         checker: checker.to_string(),
         file: file.to_string(),
         message: msg.to_string(),
         severity: sev,
+        key,
+        causes,
     });
+}
+
+/// Whether the project has any of the scaffold `hief init` creates. Without it,
+/// a missing scaffold file is not drift: the repo only uses `hief check`.
+fn uses_scaffold(project_root: &Path) -> bool {
+    [
+        "conventions.toml",
+        "router.toml",
+        "context",
+        "patterns",
+        "skills",
+        "golden",
+    ]
+    .iter()
+    .any(|p| project_root.join(".hief").join(p).exists())
 }
 
 fn check_convention_paths(project_root: &Path, _config: &Config, issues: &mut Vec<DriftIssue>) {
     let conv_path = project_root.join(".hief/conventions.toml");
     if !conv_path.exists() {
+        if !uses_scaffold(project_root) {
+            return;
+        }
         push(
             issues,
             "convention_paths",
@@ -186,23 +264,26 @@ fn check_convention_paths(project_root: &Path, _config: &Config, issues: &mut Ve
             .nth(1)
             .map(|v| v.trim().trim_matches('"').trim_matches('\'').to_string());
 
-        if let Some(glob_pattern) = value {
+        // A scope can list several globs: "src/a/**/*.rs, src/b/**/*.rs".
+        for glob_pattern in value.iter().flat_map(|v| v.split(',')).map(str::trim) {
             if glob_pattern.is_empty() {
                 continue;
             }
-            let full_glob = project_root.join(&glob_pattern);
+            let full_glob = project_root.join(glob_pattern);
             let matched = glob::glob(&full_glob.to_string_lossy())
                 .ok()
                 .map(|mut it| it.next().is_some())
                 .unwrap_or(false);
 
             if !matched {
-                push(
+                push_with(
                     issues,
                     "convention_paths",
                     &format!(".hief/conventions.toml:{}", lineno + 1),
                     &format!("scope glob '{}' matches no files", glob_pattern),
                     DriftSeverity::Warning,
+                    None,
+                    vec![Cause::Glob(glob_pattern.to_string())],
                 );
             }
         }
@@ -304,7 +385,7 @@ fn check_context_staleness(project_root: &Path, config: &Config, issues: &mut Ve
             if let Some(commits_since) = git_commits_since_touch(project_root, &rel_path)
                 && commits_since > threshold_commits
             {
-                push(
+                push_with(
                     issues,
                     "context_staleness",
                     &rel_path,
@@ -313,6 +394,8 @@ fn check_context_staleness(project_root: &Path, config: &Config, issues: &mut Ve
                         commits_since, threshold_commits
                     ),
                     DriftSeverity::Warning,
+                    Some("stale".to_string()),
+                    Vec::new(),
                 );
             }
             continue;
@@ -323,7 +406,7 @@ fn check_context_staleness(project_root: &Path, config: &Config, issues: &mut Ve
             let now = now_ts();
             let age_days = (now - ts) / 86_400;
             if age_days > threshold_days {
-                push(
+                push_with(
                     issues,
                     "context_staleness",
                     &rel_path,
@@ -332,6 +415,8 @@ fn check_context_staleness(project_root: &Path, config: &Config, issues: &mut Ve
                         age_days, threshold_days
                     ),
                     DriftSeverity::Warning,
+                    Some("stale".to_string()),
+                    Vec::new(),
                 );
             }
         }
@@ -430,12 +515,18 @@ fn check_skills_referenced(project_root: &Path, config: &Config, issues: &mut Ve
                 .any(|ext| skills_dir.join(format!("{}.{}", skill_name, ext)).exists());
 
             if !exists {
-                push(
+                push_with(
                     issues,
                     "skills_referenced",
                     &format!(".hief/conventions.toml:{}", lineno + 1),
                     &format!("Referenced skill '{}' not found", skill_name),
                     DriftSeverity::Warning,
+                    None,
+                    vec![Cause::Glob(format!(
+                        "{}/{}.*",
+                        config.skills.skills_path.trim_end_matches('/'),
+                        skill_name
+                    ))],
                 );
             }
         }
@@ -456,6 +547,9 @@ fn check_context_completeness(project_root: &Path, _config: &Config, issues: &mu
     let context_dir = project_root.join(".hief/context");
 
     if !context_dir.exists() {
+        if !uses_scaffold(project_root) {
+            return;
+        }
         push(
             issues,
             "context_completeness",
@@ -562,12 +656,14 @@ fn check_patterns_index_sync(project_root: &Path, _config: &Config, issues: &mut
 
     for indexed_file in &indexed {
         if !patterns_dir.join(indexed_file).exists() {
-            push(
+            push_with(
                 issues,
                 "patterns_index_sync",
                 ".hief/patterns/INDEX.md",
                 &format!("INDEX.md references missing file '{}'", indexed_file),
                 DriftSeverity::Error,
+                None,
+                vec![Cause::Path(format!(".hief/patterns/{indexed_file}"))],
             );
         }
     }
@@ -624,7 +720,7 @@ fn check_npm_docs_drift(project_root: &Path, _config: &Config, issues: &mut Vec<
                     .unwrap_or(&md)
                     .to_string_lossy()
                     .to_string();
-                push(
+                push_with(
                     issues,
                     "npm_docs_drift",
                     &rel,
@@ -633,6 +729,8 @@ fn check_npm_docs_drift(project_root: &Path, _config: &Config, issues: &mut Vec<
                         script
                     ),
                     DriftSeverity::Warning,
+                    None,
+                    vec![Cause::Path("package.json".to_string())],
                 );
             }
         }
@@ -651,6 +749,7 @@ fn check_dependency_version_conflicts(
     }
 
     let mut versions_by_dep: BTreeMap<String, BTreeMap<String, Vec<String>>> = BTreeMap::new();
+    let mut files_by_dep: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
 
     for pkg in packages {
         let rel = pkg
@@ -677,6 +776,10 @@ fn check_dependency_version_conflicts(
             if let Some(obj) = value.get(field).and_then(|v| v.as_object()) {
                 for (dep, ver) in obj {
                     if let Some(ver_str) = ver.as_str() {
+                        files_by_dep
+                            .entry(dep.clone())
+                            .or_default()
+                            .insert(rel.clone());
                         versions_by_dep
                             .entry(dep.clone())
                             .or_default()
@@ -700,7 +803,7 @@ fn check_dependency_version_conflicts(
             locations.push(format!("{} -> {}", ver, locs.join(", ")));
         }
 
-        push(
+        push_with(
             issues,
             "dependency_version_conflicts",
             "package.json",
@@ -711,6 +814,13 @@ fn check_dependency_version_conflicts(
                 locations.join("; ")
             ),
             DriftSeverity::Warning,
+            Some(format!("{dep} [{}]", versions.join(", "))),
+            files_by_dep
+                .remove(&dep)
+                .unwrap_or_default()
+                .into_iter()
+                .map(Cause::Path)
+                .collect(),
         );
     }
 }
@@ -829,6 +939,55 @@ mod tests {
     }
 
     #[test]
+    fn repo_without_scaffold_is_clean() {
+        let root = tempdir().expect("tempdir");
+        let cfg = Config::default();
+        std::fs::create_dir_all(root.path().join(".hief")).expect("mkdir");
+        std::fs::write(root.path().join(".hief/drift-baseline.json"), "{}").expect("write");
+        assert!(run(root.path(), &cfg).expect("run").issues.is_empty());
+
+        // With part of the scaffold, a missing piece is still drift.
+        std::fs::create_dir_all(root.path().join(".hief/patterns")).expect("mkdir");
+        let files: Vec<_> = run(root.path(), &cfg)
+            .expect("run")
+            .issues
+            .into_iter()
+            .map(|i| i.file)
+            .collect();
+        assert_eq!(files, [".hief/conventions.toml", ".hief/context/"]);
+    }
+
+    #[test]
+    fn convention_scope_can_list_several_globs() {
+        let root = tempdir().expect("tempdir");
+        std::fs::create_dir_all(root.path().join(".hief")).expect("mkdir");
+        std::fs::create_dir_all(root.path().join("src")).expect("mkdir");
+        std::fs::write(root.path().join("src/a.rs"), "").expect("write");
+        std::fs::write(
+            root.path().join(".hief/conventions.toml"),
+            "scope = \"src/*.rs, lib/*.rs\"\n",
+        )
+        .expect("write");
+        let mut issues = Vec::new();
+        check_convention_paths(root.path(), &Config::default(), &mut issues);
+        assert_eq!(issues.len(), 1);
+        assert!(issues[0].message.contains("'lib/*.rs'"));
+    }
+
+    #[test]
+    fn cause_matching() {
+        let path = Cause::Path("src/a".into());
+        assert!(path.matches("src/a") && path.matches("src/a/b.rs"));
+        assert!(!path.matches("src/ab.rs") && !path.matches("x/src/a"));
+        let suffix = Cause::Suffix("commands/chat.rs".into());
+        assert!(suffix.matches("app/src/commands/chat.rs"));
+        assert!(!suffix.matches("app/subcommands/chat.rs"));
+        assert!(Cause::Suffix("old/".into()).matches("app/old/x.rs"));
+        assert!(Cause::Glob("src/**".into()).matches("src/a/b.rs"));
+        assert!(!Cause::Glob("src/*.rs".into()).matches("src/a/b.rs"));
+    }
+
+    #[test]
     fn script_ref_extraction_works() {
         let refs = extract_script_refs("run npm run build and yarn test then pnpm run lint");
         assert!(refs.contains("build"));
@@ -844,6 +1003,8 @@ mod tests {
                 file: format!("f{}", idx),
                 message: "m".to_string(),
                 severity: DriftSeverity::Error,
+                key: None,
+                causes: Vec::new(),
             })
             .collect::<Vec<_>>();
         let report = DriftReport::build(issues, vec!["x".to_string()]);
