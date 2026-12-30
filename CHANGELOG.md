@@ -21,6 +21,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - The drift baseline hid a new TODO in a file that already had a known one, and reported an accepted issue as new when only its details changed (a stale doc, a line past the end of a file, an old context file, a dependency conflict).
 - `hief check --diff-base` missed docs broken by a file the branch deleted or renamed when the doc itself was not changed. It also works when the project is a subdirectory of the git repo.
+- Log messages go to stderr, so a warning no longer breaks the JSON from `hief --json check`.
 - `hief check` read a comma-separated `scope` in `.hief/conventions.toml` as one glob and reported that it matched nothing.
 - Two agents could both be told they had won the same expired claim. Taking, renewing and releasing a claim now run under a file lock shared by all worktrees of the clone. Agents still running 0.5.0 don't take the lock, so upgrade all of them.
 
