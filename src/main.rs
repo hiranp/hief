@@ -48,7 +48,9 @@ async fn main() {
         _ => "hief=trace",
     };
 
+    // stdout carries results (JSON, CI annotations, MCP messages), so log to stderr.
     tracing_subscriber::fmt()
+        .with_writer(std::io::stderr)
         .with_env_filter(
             EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new(filter)),
         )
@@ -241,6 +243,7 @@ async fn run(cli: Cli, project_root: PathBuf) -> anyhow::Result<()> {
             write_baseline,
             no_baseline,
             diff_base,
+            strict,
         } => {
             let opts = cli::commands::CheckOptions {
                 quiet,
@@ -248,6 +251,7 @@ async fn run(cli: Cli, project_root: PathBuf) -> anyhow::Result<()> {
                 write_baseline,
                 no_baseline,
                 diff_base,
+                strict,
             };
             // Exit 2 (not 1) for bad config or git/baseline problems, so CI can
             // tell "new drift" from "the gate itself is broken".

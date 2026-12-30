@@ -251,7 +251,7 @@ hief claims                                  # Who holds what, with expiry
 hief release 42                              # Release your claim
 hief check                                   # Run drift checker suite
 hief check --write-baseline                  # Accept today's drift; fail only on new issues
-hief check --diff-base origin/main --format github  # PR gate with annotations
+hief check --strict --diff-base origin/main --format github  # PR gate with annotations
 hief sync --backend none                     # Generate targeted sync prompt
 hief sync --backend codex --apply            # Generate prompt + run fixer backend
 hief watch --agent local-a                   # Watch filesystem + conflict warnings
@@ -277,7 +277,8 @@ hief skills export --target claude           # Write workflows as SKILL.md files
 ### Gating CI with `hief check`
 
 `hief check` needs no index (`hief index build` is not required). Exit codes:
-`0` clean, `1` new errors, `2` usage or config error (bad `hief.toml`, unknown
+`0` clean, `1` new errors (with `--strict`, also new warnings), `2` usage or
+config error (bad `hief.toml`, unknown
 git ref, corrupt baseline).
 
 On a repo that already has drift, record it once and commit the file:
@@ -287,9 +288,19 @@ hief check --write-baseline      # writes .hief/drift-baseline.json
 ```
 
 After that, `hief check` hides the known issues and fails only on new ones.
+Dead paths, stale docs, broken commands and TODOs are warnings, so pass
+`--strict` to make new ones fail. An unknown cargo subcommand is only a notice,
+because it depends on what is installed, and never fails the check.
+
+A second TODO in a file with a known one is new. A stale doc you accepted stays
+accepted until its `verified_at` changes. Baselines written by 0.5.0 still work,
+but rewrite them once to get this.
+
 Fixed issues drop out the next time you rewrite the baseline. `--no-baseline`
-ignores the file. `--diff-base <ref>` counts only issues in files changed since
-`<ref>`. `--format github` prints `::error file=…,line=…::` annotations.
+ignores the file. `--diff-base <ref>` counts only issues that changes since
+`<ref>` can have caused: those in changed files, plus docs that point at
+something the branch changed, deleted or renamed. `--format github` prints
+`::error file=…,line=…::` annotations.
 
 ```yaml
 # .github/workflows/hief.yml
@@ -304,7 +315,7 @@ jobs:
         run: |
           curl -fsSL https://github.com/hiranp/hief/releases/latest/download/hief-linux-x86_64.tar.gz | tar xz
           sudo install hief /usr/local/bin/hief
-      - run: hief check --diff-base origin/${{ github.base_ref }} --format github
+      - run: hief check --strict --diff-base origin/${{ github.base_ref }} --format github
 ```
 
 ### Claims across worktrees

@@ -30,3 +30,7 @@ port = 3100                 # only used for http transport
 docs_path = "docs"              # Root directory for generated docs
 specs_path = "docs/specs"       # Feature specs and constitution
 harness_path = "docs/harness"   # Harness specs and playbooks
+
+[drift]
+# These docs describe files that hief generates in other projects.
+ignore_paths = ["docs/SCAFFOLDING.md", "docs/harness/harness-docs.md"]

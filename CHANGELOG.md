@@ -7,12 +7,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- `hief check --strict` exits `1` on new warnings as well as errors. Dead paths, stale docs, broken commands and TODOs are warnings, so without it they never fail CI.
+
 ### Changed
 
+- The baseline format is now version 2. Version 1 files still work, with a warning; rewrite them with `hief check --write-baseline` to get the baseline fixes below.
+- `hief check` no longer reports a missing `.hief/conventions.toml` or `.hief/context/` in a repo that has no hief scaffold.
 - Minimum supported Rust version raised from 1.88 to 1.89, for the standard library's file lock.
 
 ### Fixed
 
+- The drift baseline hid a new TODO in a file that already had a known one, and reported an accepted issue as new when only its details changed (a stale doc, a line past the end of a file, an old context file, a dependency conflict).
+- `hief check --diff-base` missed docs broken by a file the branch deleted or renamed when the doc itself was not changed. It also works when the project is a subdirectory of the git repo.
+- Log messages go to stderr, so a warning no longer breaks the JSON from `hief --json check`.
+- `hief check` read a comma-separated `scope` in `.hief/conventions.toml` as one glob and reported that it matched nothing.
 - Two agents could both be told they had won the same expired claim. Taking, renewing and releasing a claim now run under a file lock shared by all worktrees of the clone. Agents still running 0.5.0 don't take the lock, so upgrade all of them.
 
 ## [0.5.0] - 2026-10-31

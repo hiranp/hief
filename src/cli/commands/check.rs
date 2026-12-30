@@ -18,12 +18,14 @@ pub struct CheckOptions {
     pub no_baseline: bool,
     /// Only count issues in files changed since this git ref.
     pub diff_base: Option<String>,
+    /// Fail on warnings too, not only on errors.
+    pub strict: bool,
 }
 
 /// Run drift detection and print the report to stdout.
 ///
-/// Returns the suggested exit code: 0 = clean, 1 = new errors found. Usage and
-/// config problems come back as `Err`, which `main` turns into exit code 2.
+/// Returns the suggested exit code: 0 = clean, 1 = new errors (or, with
+/// `strict`, new warnings) found. Usage and config problems come back as `Err`, which `main` turns into exit code 2.
 /// Needs no index: nothing here opens `.hief/hief.db`.
 pub async fn run_check(project_root: &Path, config: &Config, opts: &CheckOptions) -> Result<i32> {
     let mut report = crate::drift::run(project_root, config)?;
@@ -41,7 +43,8 @@ pub async fn run_check(project_root: &Path, config: &Config, opts: &CheckOptions
     if let Some(base) = &opts.diff_base {
         report = baseline::diff_scope(project_root, report, base)?;
     }
-    let exit_code = if report.error_count > 0 { 1 } else { 0 };
+    let failed = report.error_count > 0 || (opts.strict && report.warning_count > 0);
+    let exit_code = i32::from(failed);
 
     match opts.format {
         CheckFormat::Json => {
@@ -140,6 +143,9 @@ pub async fn run_check(project_root: &Path, config: &Config, opts: &CheckOptions
         if report.error_count > 0 {
             println!("  Fix errors to bring the score back to 100.");
         }
+        if report.warning_count > 0 && !opts.strict {
+            println!("  Warnings do not fail this check. Pass --strict to make them fail.");
+        }
     }
 
     println!(
@@ -193,6 +199,7 @@ mod tests {
             write_baseline: false,
             no_baseline: false,
             diff_base: None,
+            strict: false,
         };
         run_check(dir.path(), &Config::default(), &opts)
             .await
@@ -209,9 +216,88 @@ mod tests {
             write_baseline,
             no_baseline: false,
             diff_base: None,
+            strict: false,
         };
         let cfg = Config::default();
         run_check(dir.path(), &cfg, &opts(true)).await.unwrap();
         assert_eq!(run_check(dir.path(), &cfg, &opts(false)).await.unwrap(), 0);
+    }
+
+    /// Runs the whole gate on a real git repo, one step per reported gap.
+    #[tokio::test]
+    async fn strict_gate_fails_only_on_new_problems() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let write = |path: &str, body: &str| {
+            let p = root.join(path);
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::fs::write(p, body).unwrap();
+        };
+        let git = |args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .args(["-c", "user.email=t@t", "-c", "user.name=t"])
+                .args(args)
+                .current_dir(root)
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "git {args:?}");
+            String::from_utf8(out.stdout).unwrap().trim().to_string()
+        };
+        let commit = || {
+            git(&["add", "."]);
+            git(&["commit", "-qm", "x"]);
+        };
+        let cfg = Config::default();
+        let check = |strict: bool, write_baseline: bool, diff_base: Option<&str>| {
+            let opts = CheckOptions {
+                quiet: true,
+                format: CheckFormat::Text,
+                write_baseline,
+                no_baseline: false,
+                diff_base: diff_base.map(str::to_string),
+                strict,
+            };
+            let cfg = &cfg;
+            async move { run_check(root, cfg, &opts).await.unwrap() }
+        };
+
+        git(&["init", "-q", "-b", "main"]);
+        write("src/a.rs", "// TODO tidy\nfn a() {}\n");
+        write("src/k.rs", "fn k() {}\n");
+        write("docs/k.md", "See `src/k.rs`.\n");
+        write("AGENTS.md", "See `src/gone.rs` and `src/a.rs:99`.\n");
+        commit();
+        let sha = git(&["rev-parse", "HEAD"]);
+        write(
+            "docs/ref.md",
+            &format!("---\nverified_at: {sha}\ncovers: [src/**]\n---\n"),
+        );
+        write("src/a.rs", "// TODO tidy\nfn a() {}\nfn b() {}\n");
+        commit();
+
+        // Warnings pass by default and fail with --strict.
+        assert_eq!(check(false, false, None).await, 0);
+        assert_eq!(check(true, false, None).await, 1);
+
+        // Known issues stay known while the covered and cited files keep changing.
+        check(true, true, None).await;
+        write("src/b.rs", "fn c() {}\n");
+        write("src/a.rs", "// TODO tidy\nfn a() {}\n");
+        commit();
+        assert_eq!(check(true, false, None).await, 0);
+
+        // A second TODO in a file that already has a known one is new.
+        write("src/a.rs", "// TODO tidy\n// TODO more\nfn a() {}\n");
+        assert_eq!(check(true, false, None).await, 1);
+        write("src/a.rs", "// TODO tidy\nfn a() {}\n");
+
+        // Renaming a file breaks a doc the branch did not touch.
+        git(&["mv", "src/k.rs", "src/renamed.rs"]);
+        commit();
+        assert_eq!(check(true, false, Some("HEAD~1")).await, 1);
+        // An unrelated change is not blamed for it.
+        write("notes.txt", "x\n");
+        commit();
+        assert_eq!(check(true, false, Some("HEAD~1")).await, 0);
     }
 }
